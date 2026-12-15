@@ -2,24 +2,52 @@ pipeline {
   agent {
     docker {
       image 'jenkins-maven-agent:java11-docker29'
-      args '--user root -v /var/run/docker.sock:/var/run/docker.sock' // mount Docker socket to access the host's Docker daemon
+      args '--user root -v /var/run/docker.sock:/var/run/docker.sock'
     }
   }
+
   stages {
+
     stage('Checkout') {
       steps {
-        sh 'echo passed'
-        //git branch: 'main', url: 'https://github.com/bhoolokamsekhar/jenkins-pipeline-project.git'
+        sh 'echo Checkout completed'
       }
     }
+
+    stage('Detect Changes') {
+      steps {
+        script {
+          def changedFiles = sh(
+            script: 'git diff-tree --no-commit-id --name-only -r HEAD',
+            returnStdout: true
+          ).trim().split('\n').findAll { it }
+
+          def deploymentFile = 'java-maven-sonar-argocd-helm-k8s/spring-boot-app-manifests/deployment.yml'
+
+          env.SKIP_PIPELINE = (
+            changedFiles.size() > 0 &&
+            changedFiles.every { it == deploymentFile }
+          ) ? 'true' : 'false'
+
+          echo "Manifest-only change: ${env.SKIP_PIPELINE}"
+        }
+      }
+    }
+
     stage('Build and Test') {
+      when {
+        expression { env.SKIP_PIPELINE != 'true' }
+      }
       steps {
         sh 'ls -ltr'
-        // build the project and create a JAR file
         sh 'cd java-maven-sonar-argocd-helm-k8s/spring-boot-app && mvn clean package'
       }
     }
+
     stage('Static Code Analysis') {
+      when {
+        expression { env.SKIP_PIPELINE != 'true' }
+      }
       environment {
         SONAR_URL = "http://3.107.248.219:9000"
       }
@@ -29,41 +57,56 @@ pipeline {
         }
       }
     }
+
     stage('Build and Push Docker Image') {
+      when {
+        expression { env.SKIP_PIPELINE != 'true' }
+      }
       environment {
         DOCKER_IMAGE = "sekharb1242/ultimate-cicd:${BUILD_NUMBER}"
-        // DOCKERFILE_LOCATION = "java-maven-sonar-argocd-helm-k8s/spring-boot-app/Dockerfile"
         REGISTRY_CREDENTIALS = credentials('docker-cred')
       }
       steps {
         script {
-            sh 'docker version'
-            sh 'cd java-maven-sonar-argocd-helm-k8s/spring-boot-app && docker build -t ${DOCKER_IMAGE} .'
-            def dockerImage = docker.image("${DOCKER_IMAGE}")
-            docker.withRegistry('https://index.docker.io/v1/', "docker-cred") {
-                dockerImage.push()
-            }
+          sh 'docker version'
+          sh 'cd java-maven-sonar-argocd-helm-k8s/spring-boot-app && docker build -t ${DOCKER_IMAGE} .'
+
+          def dockerImage = docker.image("${DOCKER_IMAGE}")
+
+          docker.withRegistry('https://index.docker.io/v1/', "docker-cred") {
+            dockerImage.push()
+          }
         }
       }
     }
+
     stage('Update Deployment File') {
-        environment {
-            GIT_REPO_NAME = "jenkins-pipeline-project"
-            GIT_USER_NAME = "bhoolokamsekhar"
+      when {
+        expression { env.SKIP_PIPELINE != 'true' }
+      }
+      environment {
+        GIT_REPO_NAME = "jenkins-pipeline-project"
+        GIT_USER_NAME = "bhoolokamsekhar"
+      }
+      steps {
+        withCredentials([string(credentialsId: 'github', variable: 'GITHUB_TOKEN')]) {
+          sh '''
+            git config user.email "bholokams@gmail.com"
+            git config user.name "bhoolokamsekhar"
+
+            sed -i -E "s|(image: sekharb1242/ultimate-cicd:).*|\\1${BUILD_NUMBER}|" java-maven-sonar-argocd-helm-k8s/spring-boot-app-manifests/deployment.yml
+
+            git add java-maven-sonar-argocd-helm-k8s/spring-boot-app-manifests/deployment.yml
+
+            if ! git diff --cached --quiet; then
+              git commit -m "Update deployment image to version ${BUILD_NUMBER}"
+              git push https://${GITHUB_TOKEN}@github.com/${GIT_USER_NAME}/${GIT_REPO_NAME} HEAD:main
+            else
+              echo "No deployment changes to commit"
+            fi
+          '''
         }
-        steps {
-            withCredentials([string(credentialsId: 'github', variable: 'GITHUB_TOKEN')]) {
-                sh '''
-                    git config user.email "bholokams@gmail.com"
-                    git config user.name "bhoolokamsekhar"
-                    BUILD_NUMBER=${BUILD_NUMBER}
-                    sed -i "s/replaceImageTag/${BUILD_NUMBER}/g" java-maven-sonar-argocd-helm-k8s/spring-boot-app-manifests/deployment.yml
-                    git add java-maven-sonar-argocd-helm-k8s/spring-boot-app-manifests/deployment.yml
-                    git commit -m "Update deployment image to version ${BUILD_NUMBER}"
-                    git push https://${GITHUB_TOKEN}@github.com/${GIT_USER_NAME}/${GIT_REPO_NAME} HEAD:main
-                '''
-            }
-        }
+      }
     }
   }
 }
